@@ -177,16 +177,19 @@ def get_WRF_MADE_modpar(sgs, m0s, m3s):
 
 def get_wrf_sd_params(xr_in):
     """
-    m0 units are [# m^-3]
-    m3 units are [m^3 m^-3]
+    m0 units returned: [# m^-3] (converted from wrfout [# kg-dryair^-1] via ALT [m^3 kg-dryair^-1])
+    m3 units returned: [m^3 m^-3] (already volumetric in WRF `module_aerosols_soa_vbs_het.F:497-499`)
     """
-    m0s = [xr_in['nu0'], xr_in['ac0'], xr_in['corn']]  # 0 moments
-    m3s = [xr_in['NU3'], xr_in['AC3'], xr_in['COR3']]  # 3rd moments
+    m0s = [xr_in['nu0'], xr_in['ac0'], xr_in['corn']]  # [# / kg-dryair] in chem array
+    m3s = [xr_in['NU3'], xr_in['AC3'], xr_in['COR3']]  # [m^3 / m^3-dryair]
 
-    # Note: that inverse density (ALT) is only applied to aerosols (to and convert from mixing ratio x/kg-dryair to x/m^3) and not to moments m0s and m3s
-    # inv_density = nc['ALT'][:]
-    # m0s = [moment / inv_density for moment in m0s]
-    # m3s = [moment / inv_density for moment in m3s]
+    # Per `module_aerosols_soa_vbs_het.F` lines 497-499 and 548-556:
+    # NU3/AC3/COR3 are output as volumetric [m^3 / m^3-dryair], whereas nu0/ac0/corn
+    # reside in `chem` and are multiplied back by `alt` at the end of the chemistry step,
+    # so they are stored in wrfout as [# / kg-dryair] and must be divided by `ALT`.
+    if 'ALT' in xr_in:
+        inv_density = xr_in['ALT']  # [m^3 / kg-dryair]
+        m0s = [moment / inv_density for moment in m0s]
 
     sgs = [np.ones(m0s[0].shape)*sg for sg in MADE_MODES_SIGMA]
     sgs = [xr.DataArray(data=sg, coords=m0s[0].coords, dims=m0s[0].dims, name='sg{}'.format(index)) for index, sg in enumerate(sgs)]  # convert to xarray
