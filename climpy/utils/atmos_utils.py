@@ -4,11 +4,13 @@ import numpy as np
 import scipy as sp
 import scipy.constants
 import xarray as xr
-from ambiance import Atmosphere
 
 __author__ = 'Sergey Osipov <Serega.Osipov@gmail.com>'
 
-DRY_AIR_MOLAR_MASS = 29 * 10 ** -3  # kg mol^-1
+# CIPM-2007 standard molar mass of dry air (Picard et al., 2008, Metrologia 45, 149-155)
+DRY_AIR_MOLAR_MASS = 28.96546e-3  # kg mol^-1
+WATER_MOLAR_MASS = 18.01528e-3    # kg mol^-1
+STANDARD_GRAVITY = 9.80665        # m s^-2
 
 
 def air_number_density(p, t):
@@ -115,6 +117,8 @@ def get_standard_atmospheric_profile(date):
     :param date:
     :return:
     '''
+    from ambiance import Atmosphere
+
     z_stag = np.linspace(0, 75e3, num=100)
     standard_atm_stag_ds = Atmosphere(z_stag)
 

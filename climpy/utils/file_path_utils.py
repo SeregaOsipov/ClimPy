@@ -14,19 +14,30 @@ def set_env(env):
     global root_data_path
     if env == 'local':
         root_path = os.path.expanduser('~')
-    if env == 'workstation':  # KAUST workstation in the office
-        root_path = '/home/osipovs/'
-        root_data_path = '/HDD2/'
-    if env == 'MacBook':
+        root_data_path = os.environ.get('CLIMPY_DATA_ROOT', os.path.expanduser('~'))
+    elif env == 'z8_fury':
+        root_path = os.environ.get('CLIMPY_ROOT', os.path.expanduser('~'))
+        root_data_path = os.environ.get('CLIMPY_DATA_ROOT', '/scratch')
+    elif env == 'workstation':  # Workstation / KAUST office workstation
+        root_path = os.environ.get('CLIMPY_ROOT', os.path.expanduser('~'))
+        if os.environ.get('CLIMPY_DATA_ROOT'):
+            root_data_path = os.environ['CLIMPY_DATA_ROOT']
+        elif os.path.exists('/HDD2/'):
+            root_data_path = '/HDD2/'
+        elif os.path.exists('/scratch/Data'):
+            root_data_path = '/scratch'
+        else:
+            root_data_path = os.path.expanduser('~')
+    elif env == 'MacBook':
         root_path = '/Users/osipovs/'
         root_data_path = '/Users/osipovs/'
-    if env == 'Levante':
+    elif env == 'Levante':
         root_path = STORAGE_PATH_LEVANTE
         root_data_path = STORAGE_PATH_LEVANTE
-    if env == 'Shaheen':
+    elif env == 'Shaheen':
         root_path = STORAGE_PATH_SHAHEEN
         root_data_path = STORAGE_PATH_SHAHEEN
-    if env == 'qeeri_tower_7810':
+    elif env == 'qeeri_tower_7810':
         root_path = '/scratch'
         root_data_path = '/scratch'
 
@@ -35,11 +46,14 @@ def get_root_path_on_hpc():
     global root_path
 
     if root_path is None:
-        root_path = os.path.expanduser('~')  # local first
-        if os.path.exists(STORAGE_PATH_SHAHEEN):
+        if os.environ.get('CLIMPY_ROOT'):
+            root_path = os.environ['CLIMPY_ROOT']
+        elif os.path.exists(STORAGE_PATH_SHAHEEN):
             root_path = STORAGE_PATH_SHAHEEN
         elif os.path.exists(STORAGE_PATH_LEVANTE + 'Data/'):
             root_path = STORAGE_PATH_LEVANTE
+        else:
+            root_path = os.path.expanduser('~')
     return root_path
 
 
@@ -47,11 +61,16 @@ def get_root_storage_path_on_hpc():
     global root_data_path
 
     if root_data_path is None:
-        root_data_path = os.path.expanduser('~')  # local first
-        if os.path.exists(STORAGE_PATH_SHAHEEN):
+        if os.environ.get('CLIMPY_DATA_ROOT'):
+            root_data_path = os.environ['CLIMPY_DATA_ROOT']
+        elif os.path.exists(STORAGE_PATH_SHAHEEN):
             root_data_path = STORAGE_PATH_SHAHEEN
         elif os.path.exists(STORAGE_PATH_LEVANTE + 'Data/'):
             root_data_path = STORAGE_PATH_LEVANTE
+        elif os.path.exists('/scratch/Data'):
+            root_data_path = '/scratch'
+        else:
+            root_data_path = os.path.expanduser('~')
     return root_data_path
 
 

@@ -1,11 +1,10 @@
-def check_and_generate_earthdata_netrc():
+def check_and_generate_earthdata_netrc(netrc_fp=None):
     '''
     See description in https://disc.gsfc.nasa.gov/information/howto?keywords=%22Earthdata%20Cloud%22&title=How%20to%20Directly%20Access%20MERRA-2%20Data%20from%20an%20S3%20Bucket%20with%20Python%20from%20a%20Cloud%20Environment
     :return:
     '''
 
     from netrc import netrc
-    from subprocess import Popen
     import os
     from getpass import getpass
 
@@ -13,37 +12,37 @@ def check_and_generate_earthdata_netrc():
     prompts = ['Enter NASA Earthdata Login Username \n(or create an account at urs.earthdata.nasa.gov): ',
                'Enter NASA Earthdata Login Password: ']
 
-    # Determine if netrc file exists, and if so, if it includes NASA Earthdata Login Credentials
+    netrc_path = os.path.expanduser(netrc_fp or "~/.netrc")
     try:
-        netrcDir = os.path.expanduser("~/.netrc")
-        netrc(netrcDir).authenticators(urs)[0]
-
-    # Below, create a netrc file and prompt user for NASA Earthdata Login Username and Password
+        auth = netrc(netrc_path).authenticators(urs)
+        if auth is not None:
+            return
     except FileNotFoundError:
-        homeDir = os.path.expanduser("~")
-        Popen('touch {0}.netrc | chmod og-rw {0}.netrc | echo machine {1} >> {0}.netrc'.format(homeDir + os.sep, urs), shell=True)
-        Popen('echo login {} >> {}.netrc'.format(getpass(prompt=prompts[0]), homeDir + os.sep), shell=True)
-        Popen('echo password {} >> {}.netrc'.format(getpass(prompt=prompts[1]), homeDir + os.sep), shell=True)
+        pass
 
-    # Determine OS and edit netrc file if it exists but is not set up for NASA Earthdata Login
-    except TypeError:
-        homeDir = os.path.expanduser("~")
-        Popen('echo machine {1} >> {0}.netrc'.format(homeDir + os.sep, urs), shell=True)
-        Popen('echo login {} >> {}.netrc'.format(getpass(prompt=prompts[0]), homeDir + os.sep), shell=True)
-        Popen('echo password {} >> {}.netrc'.format(getpass(prompt=prompts[1]), homeDir + os.sep), shell=True)
+    username = getpass(prompt=prompts[0])
+    password = getpass(prompt=prompts[1])
+    entry = f"machine {urs} login {username} password {password}\n"
+    need_leading_newline = os.path.exists(netrc_path) and os.path.getsize(netrc_path) > 0
+    fd = os.open(netrc_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            if need_leading_newline:
+                f.write("\n")
+            f.write(entry)
+    finally:
+        os.chmod(netrc_path, 0o600)
 
 
-def get_credentials_from_netrc():  # get the password from ~/.netrc
+def get_credentials_from_netrc(host='urs.earthdata.nasa.gov', netrc_fp=None):  # get the password from ~/.netrc
+    from netrc import netrc
     import os
-    netrc_fp = os.path.expanduser("~/.netrc")
-    with open(netrc_fp) as f:
-        line = f.readline()
-    parts = line.split(' ')
-    username = parts[-3]
-    password = parts[-1]
-    # username = "username" # replace with your EarthData username
-    # password = "password"  # replace with your EarthData password
 
+    netrc_path = os.path.expanduser(netrc_fp or "~/.netrc")
+    auth = netrc(netrc_path).authenticators(host)
+    if auth is None:
+        raise KeyError(f"Credentials for {host!r} not found in {netrc_path}")
+    username, _, password = auth
     return username, password
 
 

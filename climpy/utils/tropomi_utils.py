@@ -1,10 +1,12 @@
 import glob
 import os
+import re
 from argparse import Namespace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import requests
 import xarray as xr
@@ -33,7 +35,7 @@ QA_THRESHOLDS = {
 }
 
 
-def get_tropomi_species_configs():
+def get_tropomi_species_configs(include_o3_pr: bool = False):
     '''
     cdse_tropomi_key: used in online request to CDSE
     tropomi_key: variable name in the TROPOMI netcdf file
@@ -42,12 +44,14 @@ def get_tropomi_species_configs():
     ch4_settings = SimpleNamespace(diag_key='ch4', tropomi_key='methane_mixing_ratio_bias_corrected', cdse_tropomi_key='L2__CH4___')
     no2_settings = SimpleNamespace(diag_key='no2', tropomi_key='nitrogendioxide_tropospheric_column', cdse_tropomi_key='L2__NO2___')
     so2_settings = SimpleNamespace(diag_key='so2', tropomi_key='sulfurdioxide_total_vertical_column', cdse_tropomi_key='L2__SO2___')
-    # o3_settings = SimpleNamespace(diag_key='o3', tropomi_key='ozone_profile', cdse_tropomi_key='L2__O3__PR')
+    o3_settings = SimpleNamespace(diag_key='o3_pr', tropomi_key='ozone_profile', cdse_tropomi_key='L2__O3__PR')
     co_settings = SimpleNamespace(diag_key='co', tropomi_key='carbonmonoxide_total_column_corrected', cdse_tropomi_key='L2__CO____')
     hcho_settings = SimpleNamespace(diag_key='hcho', tropomi_key='formaldehyde_tropospheric_vertical_column', cdse_tropomi_key='L2__HCHO__')
     chocho_settings = SimpleNamespace(diag_key='chocho', tropomi_key='glyoxal_tropospheric_vertical_column', cdse_tropomi_key='L2__CHOCHO__')
-    # return [ch4_settings, no2_settings, so2_settings, o3_settings, co_settings, hcho_settings]
-    return [ch4_settings, no2_settings, so2_settings, co_settings, hcho_settings, chocho_settings]
+    configs = [ch4_settings, no2_settings, so2_settings, co_settings, hcho_settings, chocho_settings]
+    if include_o3_pr:
+        configs.append(o3_settings)
+    return configs
 
 
 def get_wrf_polygon(wrf_file_path):
@@ -69,11 +73,59 @@ def get_wrf_polygon(wrf_file_path):
 
 def configure_tropomi_credentials():
     '''
-    Setup Access Keys
-    credentials for access: https://eodata-s3keysmanager.dataspace.copernicus.eu/panel/s3-credentials
+    Setup Access Keys from environment variables or ~/.config/cdse/credentials.env.
+    Credentials for access: https://eodata-s3keysmanager.dataspace.copernicus.eu/panel/s3-credentials
     '''
-    os.environ['CDSE_S3_ACCESS'] = 'WAG1HIA5XM3OHAGB70OX'
-    os.environ['CDSE_S3_SECRET'] = 'nOf3MHPhj0EzIP3xpP3nEebHUgJAnXPyCs1HAWRq'
+    if os.environ.get('CDSE_S3_ACCESS') and os.environ.get('CDSE_S3_SECRET'):
+        return
+
+    env_path = Path.home() / '.config' / 'cdse' / 'credentials.env'
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding='utf-8').splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key in ('CDSE_S3_ACCESS', 'CDSE_S3_SECRET') and val and key not in os.environ:
+                os.environ[key] = val
+
+    if not (os.environ.get('CDSE_S3_ACCESS') and os.environ.get('CDSE_S3_SECRET')):
+        raise FileNotFoundError(
+            f"CDSE S3 credentials not found in environment variables (CDSE_S3_ACCESS, CDSE_S3_SECRET) "
+            f"or {env_path}."
+        )
+
+
+def _deduplicate_tropomi_products(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep OFFL and RPRO products and deduplicate per 5-digit orbit (RPRO > OFFL, newest version)."""
+    if df.empty or 'Name' not in df.columns:
+        return df
+    out = df[df['Name'].str.contains('OFFL|RPRO', case=False, na=False)].copy()
+    if out.empty:
+        return out
+
+    pat = re.compile(r'S5P_(RPRO|OFFL|NRTI)_L2__\w+_+\d{8}T\d{6}_\d{8}T\d{6}_(\d{5})_(\d{2})_(\d{6})')
+
+    def _sort_key(name: str):
+        m = pat.search(str(name))
+        if not m:
+            return ('', 0, 0, 0)
+        pclass, orbit, coll, proc = m.groups()
+        rank = {'RPRO': 3, 'OFFL': 2, 'NRTI': 1}.get(pclass, 0)
+        return (orbit, rank, int(coll), int(proc))
+
+    keys = out['Name'].apply(_sort_key)
+    out['_orbit'] = [k[0] for k in keys]
+    out['_rank'] = [k[1] for k in keys]
+    out['_coll'] = [k[2] for k in keys]
+    out['_proc'] = [k[3] for k in keys]
+    out = out.sort_values(['_orbit', '_rank', '_coll', '_proc'], ascending=[True, False, False, False])
+    has_orb = out['_orbit'] != ''
+    dedup_orb = out[has_orb].drop_duplicates(subset=['_orbit'], keep='first')
+    rest = out[~has_orb]
+    return pd.concat([dedup_orb, rest], ignore_index=True).drop(columns=['_orbit', '_rank', '_coll', '_proc'])
 
 
 def fetch_tropomi_metadata_online(start_date, end_date, wkt_polygon, cdse_tropomi_key):
@@ -90,7 +142,6 @@ def fetch_tropomi_metadata_online(start_date, end_date, wkt_polygon, cdse_tropom
     )
 
     full_url = f"{base_url}?{query_filter}&$top=1000&$expand=Attributes&$orderby=ContentDate/Start"
-    # print(full_url)
 
     # 5. Execute Request
     response = requests.get(full_url)
@@ -99,12 +150,7 @@ def fetch_tropomi_metadata_online(start_date, end_date, wkt_polygon, cdse_tropom
         return pd.DataFrame()
 
     df = pd.DataFrame.from_dict(response.json()['value'])
-
-    # Filter for Offline (OFFL) as per your original requirement
-    if not df.empty:
-        df = df[df['Name'].str.contains('OFFL', case=False, na=False)]
-
-    return df
+    return _deduplicate_tropomi_products(df)
 
 
 def fetch_tropomi_chocho_metadata_online(start_time, end_time, bbox, download_dir=None):
@@ -228,10 +274,7 @@ def fetch_online_tropomi_metadata_TBD(key):  # TBD
     print('Getting a request for {} at:\n{}'.format(key, url))
     json = requests.get(url).json()
     df = pd.DataFrame.from_dict(json['value'])
-    # Additional filtering for SO2, to remove RPRO and only keep OFFL cases
-    df = df[df['Name'].str.contains('OFFL', case=False, na=False)]
-
-    return df
+    return _deduplicate_tropomi_products(df)
 
 
 def add_dates_to_metadata(df):
@@ -260,74 +303,137 @@ def prepare_tropomi_meta_data(config):
     return meta_df
 
 
+def reconstruct_tm5_interfaces_from_midpoints(a_mid_b2t, b_mid_b2t):
+    """Reconstruct ``(N, 2)`` TM5 ``[bot, top]`` hybrid coefficients from ``(N,)`` midpoints."""
+    a_mid = np.asarray(a_mid_b2t, dtype=np.float64).ravel()
+    b_mid = np.asarray(b_mid_b2t, dtype=np.float64).ravel()
+    n_lay = len(a_mid)
+    a_if = np.empty((n_lay, 2), dtype=np.float64)
+    b_if = np.empty((n_lay, 2), dtype=np.float64)
+
+    a_bot, b_bot = 0.0, 1.0
+    for idx in range(n_lay):
+        a_top = 2.0 * a_mid[idx] - a_bot
+        b_top = 2.0 * b_mid[idx] - b_bot
+        a_if[idx, 0], a_if[idx, 1] = a_bot, a_top
+        b_if[idx, 0], b_if[idx, 1] = b_bot, b_top
+        a_bot, b_bot = a_top, b_top
+    return a_if, b_if
+
+
+def _reconstruct_sat_edges_from_decreasing_midpoints(p_mid_da: xr.DataArray, psfc_da: xr.DataArray | None, z_dim: str = 'layer'):
+    """Given decreasing pressure midpoints (surface -> top along ``z_dim``), return ``(p_top, p_bot)``."""
+    ax = p_mid_da.dims.index(z_dim)
+    p_mid = np.moveaxis(np.asarray(p_mid_da.values, dtype=np.float64), ax, 0)
+    n_lay = p_mid.shape[0]
+    p_edge = np.empty((n_lay + 1, *p_mid.shape[1:]), dtype=np.float64)
+    p_edge[1:-1] = 0.5 * (p_mid[:-1] + p_mid[1:])
+    if psfc_da is not None:
+        ps_arr = np.broadcast_to(np.asarray(psfc_da.values, dtype=np.float64), p_mid.shape[1:])
+        p_edge[0] = np.maximum(ps_arr, p_mid[0] + 0.5 * (p_mid[0] - p_mid[1]))
+    else:
+        p_edge[0] = p_mid[0] + 0.5 * (p_mid[0] - p_mid[1])
+    p_edge[-1] = np.maximum(0.0, p_mid[-1] - 0.5 * abs(p_mid[-2] - p_mid[-1]))
+
+    # Surface -> top: edge[i] is bottom (> top), edge[i+1] is top (< bottom)
+    p_bot = np.moveaxis(p_edge[:-1], 0, ax)
+    p_top = np.moveaxis(p_edge[1:], 0, ax)
+    da_top = xr.DataArray(p_top, coords=p_mid_da.coords, dims=p_mid_da.dims, name='p_sat_top')
+    da_bot = xr.DataArray(p_bot, coords=p_mid_da.coords, dims=p_mid_da.dims, name='p_sat_bot')
+    return da_top, da_bot
+
+
 def derive_tropomi_ch4_pressure_grid(tropomi_ds):
     with xr.set_options(keep_attrs=True):
-        tropomi_ds['p_stag'] = tropomi_ds.surface_pressure - tropomi_ds.level * tropomi_ds.pressure_interval
+        # level=0..12 corresponds to bottom..top in this formula; layer=0..11 is top..bottom in L2 files
+        p_stag = (tropomi_ds.surface_pressure - tropomi_ds.level * tropomi_ds.pressure_interval).clip(min=0.0)
+        tropomi_ds['p_stag'] = p_stag
         tropomi_ds.p_stag.attrs['long_name'] = 'pressure grid'
+        p_asc = p_stag.sel(level=slice(None, None, -1))
+        layer_coord = tropomi_ds.layer if 'layer' in tropomi_ds.coords else np.arange(p_asc.sizes['level'] - 1)
+        tropomi_ds['p_sat_top'] = p_asc.isel(level=slice(0, -1)).rename({'level': 'layer'}).assign_coords(layer=layer_coord)
+        tropomi_ds['p_sat_bot'] = p_asc.isel(level=slice(1, None)).rename({'level': 'layer'}).assign_coords(layer=layer_coord)
 
 
 def derive_tropomi_no2_pressure_grid(tropomi_ds):
     with xr.set_options(keep_attrs=True):
-        # a staggered grid depends on dim vertices (low and high pressure)
-        tropomi_ds['p_stag'] = tropomi_ds.tm5_constant_a + tropomi_ds.tm5_constant_b*tropomi_ds.surface_pressure
-        tropomi_ds.p_stag.attrs['units'] = tropomi_ds.surface_pressure.units
+        # a staggered grid depends on dim vertices=[bot, top] (surface -> TOA)
+        tropomi_ds['p_stag'] = tropomi_ds.tm5_constant_a + tropomi_ds.tm5_constant_b * tropomi_ds.surface_pressure
+        tropomi_ds.p_stag.attrs['units'] = tropomi_ds.surface_pressure.attrs.get('units', 'Pa')
         tropomi_ds.p_stag.attrs['long_name'] = 'staggered pressure grid'
-        # derive pressure
+        tropomi_ds['p_sat_bot'] = tropomi_ds.p_stag.isel(vertices=0)
+        tropomi_ds['p_sat_top'] = tropomi_ds.p_stag.isel(vertices=1)
         tropomi_ds['p_rho'] = tropomi_ds.p_stag.mean(dim='vertices')
         tropomi_ds.p_rho.attrs['long_name'] = 'rho pressure grid'
 
 
 def derive_tropomi_so2_pressure_grid(tropomi_ds):
     '''
-    Vertical Grid: https://sentiwiki.copernicus.eu/__attachments/1673595/S5P-L2-DLR-PUM-400E%20-%20Sentinel-5P%20Level%202%20Product%20User%20Manual%20Sulphur%20Dioxide%20SO2%202024%20-%202.8.0.pdf#page=19.52
-    :param tropomi_ds:
-    :return:
+    Vertical Grid: DLR/BIRA TM5 hybrid midpoints reconstructed to 34 [bot, top] interfaces.
     '''
     with xr.set_options(keep_attrs=True):
+        a_if, b_if = reconstruct_tm5_interfaces_from_midpoints(
+            tropomi_ds.tm5_constant_a.values, tropomi_ds.tm5_constant_b.values
+        )
+        n_lay = a_if.shape[0]
+        layer_coord = tropomi_ds.layer if 'layer' in tropomi_ds.coords else np.arange(n_lay)
+        a_da = xr.DataArray(a_if, dims=('layer', 'vertices'), coords={'layer': layer_coord, 'vertices': [0, 1]})
+        b_da = xr.DataArray(b_if, dims=('layer', 'vertices'), coords={'layer': layer_coord, 'vertices': [0, 1]})
+        p_stag = (a_da + b_da * tropomi_ds.surface_pressure).clip(min=0.0)
+        tropomi_ds['p_stag'] = p_stag
+        tropomi_ds['p_sat_bot'] = p_stag.isel(vertices=0)
+        tropomi_ds['p_sat_top'] = p_stag.isel(vertices=1)
         tropomi_ds['p_rho'] = tropomi_ds.tm5_constant_a + tropomi_ds.tm5_constant_b * tropomi_ds.surface_pressure
-        tropomi_ds.p_rho.attrs['units'] = tropomi_ds.surface_pressure.units
+        tropomi_ds.p_rho.attrs['units'] = tropomi_ds.surface_pressure.attrs.get('units', 'Pa')
         tropomi_ds.p_rho.attrs['long_name'] = 'rho pressure grid'
 
 
 def derive_tropomi_o3_pr_pressure_grid(tropomi_ds):
     with xr.set_options(keep_attrs=True):
-        tropomi_ds['p_rho'] = tropomi_ds.pressure
+        p_var = tropomi_ds.pressure
+        z_dim = 'layer' if 'layer' in p_var.dims else 'level'
+        if z_dim != 'layer':
+            p_var = p_var.rename({z_dim: 'layer'})
+        tropomi_ds['p_rho'] = p_var
         tropomi_ds.p_rho.attrs['long_name'] = 'rho pressure grid'
+        psfc = tropomi_ds.surface_pressure if 'surface_pressure' in tropomi_ds else None
+        p_top, p_bot = _reconstruct_sat_edges_from_decreasing_midpoints(p_var, psfc, z_dim='layer')
+        tropomi_ds['p_sat_top'] = p_top
+        tropomi_ds['p_sat_bot'] = p_bot
 
 
 def derive_tropomi_co_pressure_grid(tropomi_ds):
     '''
-    pressure_levels: Pressure of the layer interfaces of the vertical grid. The pressures indicate the pressure at the bottom of each layer. The topmost layer extends to the top of atmosphere.
-    :param tropomi_ds:
-    :return:
+    pressure_levels: Pressure at the bottom interface of each of the 50 layers (TOA -> surface).
+    Topmost layer extends to TOA (0 Pa).
     '''
     with xr.set_options(keep_attrs=True):
-        # for CO product, layer means rho grid. But pressure is given at bottom interface and reuses same dimension (but should be level or staggered). Here I'm fixing it.
-        toa_pressure = xr.zeros_like(tropomi_ds.pressure_levels.isel(layer=0))
-        toa_pressure = toa_pressure.expand_dims('layer', axis=-1)
-        p_stag_grid = xr.concat([toa_pressure, tropomi_ds.pressure_levels], dim='layer')
-        p_stag_grid = p_stag_grid.rename({'layer': 'level'})
+        toa_pressure = xr.zeros_like(tropomi_ds.pressure_levels.isel(layer=0)).expand_dims('layer', axis=-1)
+        p_stag_grid = xr.concat([toa_pressure, tropomi_ds.pressure_levels], dim='layer').rename({'layer': 'level'})
         tropomi_ds['p_stag'] = p_stag_grid
         tropomi_ds.p_stag.attrs['long_name'] = 'staggered pressure grid'
 
-        tropomi_ds['p_rho'] = tropomi_ds.p_stag.rolling(level=2).mean().isel(level=slice(1, None)).rename({'level': 'layer'})
+        layer_coord = tropomi_ds.layer if 'layer' in tropomi_ds.coords else np.arange(tropomi_ds.sizes['layer'])
+        tropomi_ds['p_sat_top'] = p_stag_grid.isel(level=slice(0, -1)).rename({'level': 'layer'}).assign_coords(layer=layer_coord)
+        tropomi_ds['p_sat_bot'] = p_stag_grid.isel(level=slice(1, None)).rename({'level': 'layer'}).assign_coords(layer=layer_coord)
+        tropomi_ds['p_rho'] = 0.5 * (tropomi_ds['p_sat_top'] + tropomi_ds['p_sat_bot'])
         tropomi_ds.p_rho.attrs['long_name'] = 'rho pressure grid'
 
 
 def derive_tropomi_hcho_pressure_grid(tropomi_ds):
     '''
-    Vertical Grid: Same as NO2/SO2 (TM5 based)
-    Section 8.5: https://sentiwiki.copernicus.eu/__attachments/1673595/S5P-L2-DLR-PUM-400F%20-%20Sentinel-5P%20Level%202%20Product%20User%20Manual%20Formaldehyde%20HCHO%202022%20-%202.4.pdf?inst-v=87ef0ca0-8091-4ed6-bc9f-05ea3a6bc632#page=17.75
-    :param tropomi_ds:
-    :return:
+    Vertical Grid: Same as SO2 (TM5 hybrid midpoints reconstructed to 34 interfaces).
     '''
     derive_tropomi_so2_pressure_grid(tropomi_ds)
 
 
 def derive_tropomi_chocho_pressure_grid(tropomi_ds):
-    tropomi_ds['p_rho'] = tropomi_ds.glyoxal_profile_apriori_pressure
-    # tropomi_ds.p_rho.attrs['units'] = tropomi_ds.surface_pressure.units
-    # tropomi_ds.p_rho.attrs['long_name'] = 'rho pressure grid'
+    with xr.set_options(keep_attrs=True):
+        tropomi_ds['p_rho'] = tropomi_ds.glyoxal_profile_apriori_pressure
+        psfc = tropomi_ds.surface_pressure if 'surface_pressure' in tropomi_ds else None
+        p_top, p_bot = _reconstruct_sat_edges_from_decreasing_midpoints(tropomi_ds['p_rho'], psfc, z_dim='layer')
+        tropomi_ds['p_sat_top'] = p_top
+        tropomi_ds['p_sat_bot'] = p_bot
 
 def prep_tropomi_data(fp):
     ds = xr.open_dataset(fp, group='PRODUCT')
@@ -410,6 +516,37 @@ def visualize_pcolormesh(data_array, longitude, latitude, projection, color_scal
     return fig, ax, cbar
 
 
+def _resolve_raw_tropomi_granule(name: str, sentinel_root: str = SENTINEL_DATA_ROOT_PATH) -> Path:
+    """Resolve raw TROPOMI L2 granule in ``sentinel_root`` or ``L2_raw/<PRODUCT>/`` preferring RPRO."""
+    root = Path(sentinel_root)
+    direct = root / name
+    if direct.is_file():
+        return direct
+
+    species_map = {
+        'L2__CH4': 'CH4',
+        'L2__CO_': 'CO',
+        'L2__NO2': 'NO2',
+        'L2__SO2': 'SO2',
+        'L2__HCH': 'HCHO',
+        'L2__CHO': 'CHOCHO',
+        'L2__O3_': 'O3_PR',
+    }
+    sub_dir = next((v for tok, v in species_map.items() if tok in name), '')
+    if sub_dir:
+        in_raw = root / 'L2_raw' / sub_dir / name
+        if in_raw.is_file():
+            return in_raw
+        m_orb = re.search(r'_(\d{8}T\d{6}_\d{8}T\d{6}_\d{5})_', name)
+        if m_orb and (root / 'L2_raw' / sub_dir).is_dir():
+            cands = sorted((root / 'L2_raw' / sub_dir).glob(f"*{m_orb.group(1)}*.nc"))
+            if cands:
+                # Prefer reprocessed (RPRO) or PAL products over older OFFL versions
+                cands.sort(key=lambda p: (0 if '_RPRO_' in p.name else (1 if '_PAL__' in p.name else 2), p.name))
+                return cands[0]
+    return direct
+
+
 def regrid_tropomi_on_wrf_grid_in_batch(tropomi_meta_df: pd.DataFrame, wrf_grid: str = 'AQABA_d01', tropomi_key: str = 'methane_mixing_ratio_bias_corrected'):
     '''
 
@@ -437,8 +574,9 @@ def regrid_tropomi_on_wrf_grid_in_batch(tropomi_meta_df: pd.DataFrame, wrf_grid:
     for index, name in names_ps.items():
         print('\n{}, Processing {}'.format(index, name))
         wrf_in = regridded_tropomi_folder_path + '/geo_em.nc'
-        tropomi_in = SENTINEL_DATA_ROOT_PATH + '/{}'.format(name)
-        tropomi_out = regridded_tropomi_folder_path + '/{}'.format(name)
+        raw_fp = _resolve_raw_tropomi_granule(name)
+        tropomi_in = str(raw_fp)
+        tropomi_out = regridded_tropomi_folder_path + '/{}'.format(raw_fp.name)
 
         if os.path.exists(tropomi_out):
             print(f"  -> Skipping: Output already exists at {tropomi_out}")
@@ -528,9 +666,10 @@ def prepare_tropomi_metadata(config):
 
         if config.wrf_filter_dates: meta_df = meta_df[meta_df['start_date'].between(config.wrf_filter_dates[0], config.wrf_filter_dates[1])]
 
-        # Build the WRF post-processing list to derive TROPOMI-like diagnostics
-        meta_df['wrfin_file'] = meta_df['start_date'].apply(lambda x: x.strftime('wrfout_d01_%Y-%m-%d_00_00_00'))  # name of the wrf output
-        meta_df['wrfout_file'] = meta_df['start_date'].apply(lambda x: x.strftime('wrfout_d01_%Y-%m-%d_%H_%M_%S'))  # name for the pp-ed wrf file
+        # Use midpoint UTC date of orbit granule so late-orbit timestamps align with daily wrfout
+        mid_dates = meta_df['start_date'] + (meta_df['end_date'] - meta_df['start_date']) / 2
+        meta_df['wrfin_file'] = mid_dates.apply(lambda x: x.strftime('wrfout_d01_%Y-%m-%d_00_00_00'))
+        meta_df['wrfout_file'] = mid_dates.apply(lambda x: x.strftime('wrfout_d01_%Y-%m-%d_%H_%M_%S'))
 
         # Save list of files for processing
         print('Saving metadata to \n{}'.format(diag_fp))
@@ -538,16 +677,18 @@ def prepare_tropomi_metadata(config):
         meta_df.to_csv(diag_fp, index=False)#, header=['Name'])
 
     if 'Id' in meta_df.columns:
-        display(meta_df[['Id', 'Name', 'S3Path', 'GeoFootprint']].head(3))
-        display(meta_df[['Name', 'start_date', 'wrfin_file' , 'wrfout_file']].head(3))
+        print(meta_df[['Name', 'start_date', 'wrfin_file', 'wrfout_file']].head(3))
 
     return meta_df
 
 
 def process_metadata_deriving_tropomi_like_diags(meta_df, config):
-    meta_df['wrf_tropomi_like_diag_fp'] = meta_df.wrfout_file.apply(lambda x: Path(config.wrf_output_folder_path) / 'pp/tropomi_like_{}/'.format(config.diag_key.lower()) / x)  # add file name of the wrf output sampled at station locations
+    pp_root = Path(getattr(config, 'pp_output_folder_path', config.wrf_output_folder_path))
+    meta_df['wrf_tropomi_like_diag_fp'] = meta_df.wrfout_file.apply(lambda x: pp_root / 'pp/tropomi_like_{}/'.format(config.diag_key.lower()) / x)  # add file name of the wrf output sampled at station locations
     meta_df['wrfout_fp'] = meta_df.wrfin_file.apply(lambda x: Path(config.wrf_output_folder_path) / x)  # add file name of the wrf output sampled at station locations
-    meta_df['tropomi_granule_fp'] = meta_df.Name.apply(lambda x: Path(SENTINEL_DATA_ROOT_PATH) / '{}'.format(config.wrf_grid_id) / x)
+    meta_df['tropomi_granule_fp'] = meta_df.Name.apply(
+        lambda x: Path(SENTINEL_DATA_ROOT_PATH) / '{}'.format(config.wrf_grid_id) / _resolve_raw_tropomi_granule(x).name
+    )
 
     for row in meta_df.itertuples():
         wrf_in = row.wrfout_fp
@@ -565,12 +706,14 @@ def process_metadata_deriving_tropomi_like_diags(meta_df, config):
             wrf_in=wrf_in,
             wrf_out=wrf_out,
             tropomi_in=tropomi_in,
+            tropomi_key=getattr(config, 'tropomi_key', 'ozone_profile'),
         )
 
         from climpy.wrf.pp_wrf_like_tropomi_ch4 import pp_wrf_like_tropomi_ch4
         from climpy.wrf.pp_wrf_like_tropomi_co import pp_wrf_like_tropomi_co
         from climpy.wrf.pp_wrf_like_tropomi_hcho import pp_wrf_like_tropomi_hcho
         from climpy.wrf.pp_wrf_like_tropomi_no2 import pp_wrf_like_tropomi_no2
+        from climpy.wrf.pp_wrf_like_tropomi_o3_profile import pp_wrf_like_tropomi_o3_profile
         from climpy.wrf.pp_wrf_like_tropomi_so2 import pp_wrf_like_tropomi_so2
         from climpy.wrf.pp_wrf_like_tropomi_chocho import pp_wrf_like_tropomi_chocho
 
@@ -581,6 +724,7 @@ def process_metadata_deriving_tropomi_like_diags(meta_df, config):
             'co' : pp_wrf_like_tropomi_co,
             'hcho': pp_wrf_like_tropomi_hcho,
             'chocho': pp_wrf_like_tropomi_chocho,
+            'o3_pr': pp_wrf_like_tropomi_o3_profile,
         }
         pp_wrf_like_tropomi_impl = processors[config.diag_key.lower()]
         pp_wrf_like_tropomi_impl(args)

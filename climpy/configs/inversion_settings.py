@@ -19,18 +19,24 @@ EMISSIONS_SRM_V_VOC_AROMATICS = 'v_voc_aromatics'
 AROMATICS_SPECIES='E_TOL, E_XYL, E_OL2, E_OLI, E_OLT, E_ALD, E_KET'.split(', ') # E_OL2 is E_ETE
 
 
+def _resolve_inversion_base_dir():
+    base_dir = Path(get_root_storage_path_on_hpc())
+    if not (base_dir / 'Data').exists() and Path('/scratch/osipovs/Data').exists():
+        return Path('/scratch/osipovs')
+    return base_dir
+
+
 def build_wrf_config_from_template(wrf_scenario, inversion_version, tropomi_species_configs=None):
     wrf_grid_id = THOFA_D02_GRID_ID
-    # base_dir = Path(get_root_storage_path_on_hpc())
-    base_dir = Path('/scratch/osipovs/')  # temp fix
+    base_dir = _resolve_inversion_base_dir()
     inv_root = base_dir / 'Data/AirQuality/THOFA/inversion' / inversion_version
 
     config = SimpleNamespace(
         wrf_grid_id=wrf_grid_id, scenario=wrf_scenario, inversion_version=inversion_version,
         wrf_output_folder_path=inv_root / 'run_srs_{scenario}/'.format(scenario=wrf_scenario),
-        wrf_tropomi_like_diags_folder_path_template='/scratch/osipovs/Data/AirQuality/THOFA/inversion/{version}/run_srs_{scenario}/pp/tropomi_like_{diag_key}/',
+        wrf_tropomi_like_diags_folder_path_template=str(inv_root / 'run_srs_{scenario}/pp/tropomi_like_{diag_key}/'),
         tropomi_fp_template = SENTINEL_DATA_ROOT_PATH + '/{}/'.format(wrf_grid_id),
-        tropomi_meta_data_folder_path='/scratch/osipovs/Data/AirQuality/THOFA/inversion/tropomi_meta_data/'
+        tropomi_meta_data_folder_path=str(base_dir / 'Data/AirQuality/THOFA/inversion/tropomi_meta_data/')
     )
 
     if tropomi_species_configs is not None:
@@ -40,14 +46,19 @@ def build_wrf_config_from_template(wrf_scenario, inversion_version, tropomi_spec
 
 
 def initialize_tropomi_section_of_wrf_config(wrf_config, tropomi_species_configs):
+    pp_root = Path(getattr(wrf_config, 'pp_output_folder_path', wrf_config.wrf_output_folder_path))
     fps_dict = {}
     for tropomi_specie in tropomi_species_configs:
-        fps_dict[tropomi_specie.diag_key] = wrf_config.wrf_output_folder_path / 'pp/tropomi_like_{diag_key}.nc'.format(diag_key=tropomi_specie.diag_key)
+        fps_dict[tropomi_specie.diag_key] = pp_root / 'pp/tropomi_like_{diag_key}.nc'.format(diag_key=tropomi_specie.diag_key)
     wrf_config.wrf_tropomi_like_diag_fps = fps_dict
 
     fps_dict = {}
+    meta_dir = Path(wrf_config.tropomi_meta_data_folder_path)
     for tropomi_specie in tropomi_species_configs:
-        fps_dict[tropomi_specie.diag_key] = Path(wrf_config.tropomi_meta_data_folder_path) / 'tropomi_meta_{}.csv'.format(tropomi_specie.diag_key.lower())
+        cand = meta_dir / 'tropomi_meta_{}.csv'.format(tropomi_specie.diag_key.lower())
+        if not cand.exists() and tropomi_specie.diag_key.lower() == 'o3_pr' and (meta_dir / 'tropomi_meta_o3.csv').exists():
+            cand = meta_dir / 'tropomi_meta_o3.csv'
+        fps_dict[tropomi_specie.diag_key] = cand
     wrf_config.tropomi_meta_data_fps = fps_dict
 
     # # config.wrf_fp = config.wrf_tropomi_like_diags_folder_path_template.format(version=config.inversion_version, scenario=config.scenarios[0], diag_key=config.diag_key)  # wrf_tropomi_like_diag_fp
@@ -58,9 +69,7 @@ def initialize_tropomi_section_of_wrf_config(wrf_config, tropomi_species_configs
 
 
 def generate_inversion_config(inversion_version='v2', mapping_version='vTHOFA_TROPOMI', emissions_srs_version=EMISSIONS_SRM_V1):  # vETH
-    base_dir = Path(get_root_storage_path_on_hpc())
-    base_dir = Path('/scratch/')  # temp fix
-    print('Manually set base dir to /scratch/')
+    base_dir = _resolve_inversion_base_dir()
     inv_root = base_dir / 'Data/AirQuality/THOFA/inversion'
     versioned_inv_root = inv_root / inversion_version / 'derivatives' / emissions_srs_version
 
